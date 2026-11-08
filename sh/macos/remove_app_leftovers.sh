@@ -1,66 +1,89 @@
 #!/usr/bin/env bash
-
-# Delete leftover files for a removed macOS application
-# Usage: ./remove_app_leftovers.sh [-n|--dry-run] [-f|--fuzzy] <AppName|BundleID> [...]
-#   Example: ./remove_app_leftovers.sh Arc company.thebrowser.Browser
 #
-# Matches whole words of a name: "Arc" finds "Arc" and "com.foo.Arc",
-# but NOT "Search" / "Archive". --fuzzy switches to plain substring matching.
+# remove_app_leftovers.sh - delete everything a macOS app left behind (or uninstall it).
+#
+# Usage: ./remove_app_leftovers.sh [options] <AppName|BundleID> [...]
+#   -n, --dry-run     list what would be removed, change nothing
+#   -y, --yes         remove everything found without asking
+#   -t, --trash       move to the Trash instead of deleting
+#   -f, --fuzzy       plain substring matching instead of whole words
+#   -u, --uninstall   also remove the app bundle itself (quits the app first)
+#   -h, --help
+#
+#   Example: ./remove_app_leftovers.sh Arc company.thebrowser.Browser
+#            ./remove_app_leftovers.sh -u "Visual Studio Code" com.microsoft.VSCode
+#
+# Matches whole words of a name: "Arc" finds "Arc" and "com.foo.Arc", but NOT
+# "Search" / "Archive". Apple components (com.apple.*) are never touched.
 
-set -euo pipefail
+set -uo pipefail
+. "$(cd "$(dirname "$0")" && pwd)/lib/common.sh"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
-
-usage() { sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//'; }
-
-DRY_RUN=0
 FUZZY=0
+UNINSTALL=0
 TARGETS=()
-for a in "$@"; do
-    case "$a" in
-        -n|--dry-run) DRY_RUN=1 ;;
+while [ $# -gt 0 ]; do
+    cl_common_opt "$1" && { shift; continue; }
+    case "$1" in
         -f|--fuzzy) FUZZY=1 ;;
-        -h|--help) usage; exit 0 ;;
-        -*) usage; exit 1 ;;
-        *) TARGETS+=("$a") ;;
+        -u|--uninstall) UNINSTALL=1 ;;
+        -*) cl_bad_opt "$1" ;;
+        *) TARGETS[${#TARGETS[@]}]=$1 ;;
     esac
+    shift
 done
 
-[ ${#TARGETS[@]} -gt 0 ] || { usage; exit 1; }
+[ ${#TARGETS[@]} -gt 0 ] || { cl_usage; exit 1; }
 for t in "${TARGETS[@]}"; do
     if [ "${#t}" -lt 3 ]; then
-        echo -e "${RED}Name '${t}' is too short (min 3 characters).${NC}"; exit 1
+        echo "${RED}Name '${t}' is too short (min 3 characters).${NC}" >&2; exit 1
     fi
     if [[ "$(echo "$t" | tr '[:upper:]' '[:lower:]')" == com.apple.* ]]; then
-        echo -e "${RED}Apple system components (${t}) are never removed.${NC}"; exit 1
+        echo "${RED}Apple system components (${t}) are never removed.${NC}" >&2; exit 1
     fi
 done
-[ "$(uname)" = "Darwin" ] || { echo "This script is for macOS only." >&2; exit 1; }
+cl_init
 
-echo -e "${BLUE}=== Searching leftovers for: ${TARGETS[*]} ===${NC}\n"
+cl_section "Leftovers of: ${TARGETS[*]}"
 
-# Warn if the app is still installed or running
+# Installed bundles of the targets
+APPS=()
 for t in "${TARGETS[@]}"; do
-    installed=""
     if [[ "$t" == *.* ]]; then
-        installed=$(mdfind "kMDItemCFBundleIdentifier == '$t'" 2>/dev/null | head -n 1 || true)
+        while IFS= read -r a; do
+            [ -n "$a" ] && APPS[${#APPS[@]}]=$a
+        done < <(mdfind "kMDItemCFBundleIdentifier == '$t'" 2>/dev/null | grep -E "^(/Applications|$HOME/Applications)/.*\.app$")
     else
         for d in /Applications "$HOME/Applications"; do
-            [ -d "$d/$t.app" ] && installed="$d/$t.app"
+            [ -d "$d/$t.app" ] && APPS[${#APPS[@]}]="$d/$t.app"
         done
     fi
-    if [ -n "$installed" ]; then
-        echo -e "${YELLOW}⚠ '${t}' is still installed: ${installed}${NC}"
-        echo -e "${YELLOW}  Deleting its data will reset the app's settings/profile.${NC}\n"
-    fi
-    if pgrep -fi "/${t}.app/" >/dev/null 2>&1; then
-        echo -e "${YELLOW}⚠ '${t}' is running, quit it before deleting.${NC}\n"
-    fi
 done
+
+if [ ${#APPS[@]} -gt 0 ]; then
+    for a in "${APPS[@]}"; do
+        if [ "$UNINSTALL" -eq 1 ]; then
+            cl_add 1 "$(cl_tilde "$a")  (the application)" "$a"
+        else
+            echo "${YELLOW}⚠ Still installed: $(cl_tilde "$a"). Deleting its data resets the app (use -u to uninstall).${NC}"
+        fi
+    done
+elif [ "$UNINSTALL" -eq 1 ]; then
+    echo "${YELLOW}No installed bundle found for: ${TARGETS[*]} (removing leftovers only).${NC}"
+fi
+
+# Quit the app before its files go away
+quit_apps() {
+    local a
+    for a in ${APPS[@]+"${APPS[@]}"}; do
+        osascript -e "quit app \"$a\"" >/dev/null 2>&1 || true
+    done
+    sleep 1
+    for a in ${APPS[@]+"${APPS[@]}"}; do
+        pkill -f "$a/Contents/" 2>/dev/null || true
+    done
+}
+[ ${#APPS[@]} -gt 0 ] && [ "$UNINSTALL" -eq 1 ] && CL_PRE_CLEAN=quit_apps
 
 # Where to look (user and system level)
 SEARCH_DIRS=(
@@ -86,8 +109,6 @@ SEARCH_DIRS=(
 )
 
 TARGETS_JOINED=$(IFS='|'; echo "${TARGETS[*]}")
-TMP_MATCHES=$(mktemp)
-trap 'rm -f "$TMP_MATCHES"' EXIT
 
 # Match entries up to depth 2 (also catches "Vendor/App"). Children of an already matched
 # folder are not listed again; com.apple.* and group.com.apple.* are always skipped.
@@ -105,68 +126,32 @@ for dir in "${SEARCH_DIRS[@]}"; do
             s = norm(rel)
             for (i = 1; i <= n; i++)
                 if (index(s, nt[i]) || (fuzzy == 1 && index(l, raw[i]))) { kept[$0] = 1; print; next }
-        }' >> "$TMP_MATCHES" || true
-done
+        }'
+done > "$CL_TMP/matches"
 
-if [ ! -s "$TMP_MATCHES" ]; then
-    echo -e "${GREEN}No leftover files found.${NC}"
+while IFS= read -r item; do
+    cl_add 1 "" "$item"
+done < "$CL_TMP/matches"
+
+# Installer receipts (metadata only; `pkgutil --forget` frees no space but keeps the package DB clean)
+forget_receipts() {
+    local pkg rc=0
+    for pkg in $(cat "$CL_TMP/receipts"); do sudo -n pkgutil --forget "$pkg" >/dev/null || rc=1; done
+    return "$rc"
+}
+if [ "$UNINSTALL" -eq 1 ]; then
+    for t in "${TARGETS[@]}"; do
+        [[ "$t" == *.* ]] && pkgutil --pkgs 2>/dev/null | grep -iF -- "$t"
+    done | sort -u > "$CL_TMP/receipts"
+    if [ -s "$CL_TMP/receipts" ]; then
+        cl_add_action 1 "Installer receipts: $(tr '\n' ' ' < "$CL_TMP/receipts")" 0 forget_receipts '' 1
+    fi
+fi
+
+if [ ${#CL_LABEL[@]} -eq 0 ] && [ "$SUMMARY" -eq 0 ]; then
+    echo "${GREEN}No leftover files found.${NC}"
     [ "$FUZZY" -eq 0 ] && echo "Hint: try --fuzzy or pass the bundle ID (osascript -e 'id of app \"Name\"')."
     exit 0
 fi
 
-FOUND_ITEMS=()
-SIZES=()
-TOTAL_KB=0
-while IFS= read -r item; do
-    kb=$(du -sk "$item" 2>/dev/null | awk '{print $1}'); kb=${kb:-0}
-    FOUND_ITEMS+=("$item"); SIZES+=("$kb")
-    TOTAL_KB=$((TOTAL_KB + kb))
-done < "$TMP_MATCHES"
-
-human() { awk -v kb="$1" 'BEGIN{ if(kb>=1048576) printf "%.2f GB",kb/1048576; else if(kb>=1024) printf "%.1f MB",kb/1024; else printf "%d KB",kb }'; }
-
-echo -e "${YELLOW}Found the following files and folders ($(human "$TOTAL_KB")):${NC}"
-for i in "${!FOUND_ITEMS[@]}"; do
-    printf "  ${RED}%2d.${NC} %9s  %s\n" "$((i + 1))" "$(human "${SIZES[$i]}")" "${FOUND_ITEMS[$i]}"
-done
-
-if [ "$DRY_RUN" -eq 1 ]; then
-    echo -e "\n${YELLOW}Dry run: nothing was deleted.${NC}"; exit 0
-fi
-
-echo ""
-read -r -p "Delete: [y] all, [s] select one by one, [N] cancel: " -n 1 REPLY
-echo ""
-
-delete_item() {
-    local item="$1"
-    [ -e "$item" ] || [ -L "$item" ] || return 0
-    # Unload launch agents/daemons first, otherwise they keep running until reboot
-    case "$item" in
-        "$HOME"/Library/LaunchAgents/*.plist) launchctl bootout "gui/$(id -u)" "$item" 2>/dev/null || true ;;
-        /Library/LaunchAgents/*.plist)        launchctl bootout "gui/$(id -u)" "$item" 2>/dev/null || true ;;
-        /Library/LaunchDaemons/*.plist)       sudo launchctl bootout system "$item" 2>/dev/null || true ;;
-    esac
-    if rm -rf "$item" 2>/dev/null || sudo rm -rf "$item"; then
-        echo -e "  ${GREEN}[Deleted]${NC} $item"
-    else
-        echo -e "  ${RED}[Failed]${NC} $item"
-    fi
-}
-
-case "$REPLY" in
-    [Yy])
-        for item in "${FOUND_ITEMS[@]}"; do delete_item "$item"; done
-        echo -e "\n${GREEN}Cleanup finished.${NC}"
-        ;;
-    [Ss])
-        for item in "${FOUND_ITEMS[@]}"; do
-            read -r -p "Delete $item ? (y/N): " -n 1 ans < /dev/tty; echo ""
-            [[ "$ans" =~ ^[Yy]$ ]] && delete_item "$item"
-        done
-        echo -e "\n${GREEN}Done.${NC}"
-        ;;
-    *)
-        echo -e "\n${YELLOW}Cancelled. No files were touched.${NC}"
-        ;;
-esac
+cl_finish "Leftovers of: ${TARGETS[*]}"

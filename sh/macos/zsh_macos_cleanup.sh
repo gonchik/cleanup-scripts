@@ -10,6 +10,7 @@
 #       --uninstall-android-studio remove Android Studio app and all its settings
 #       --reset-password-history   clear accountPolicyData history for $USER
 #                                  (slow-login fix, https://discussions.apple.com/thread/255702055)
+#       --summary                  print "kb<TAB>-<TAB>kb" of what a run would free (for the launcher)
 #   -h, --help
 #
 # Tip: always start with --dry-run.
@@ -17,7 +18,7 @@
 set -uo pipefail
 shopt -s nullglob
 
-DRY_RUN=0 ASSUME_YES=0 DEEP=0 RUST=0 UNINSTALL_AS=0 RESET_PW=0
+DRY_RUN=0 ASSUME_YES=0 DEEP=0 RUST=0 UNINSTALL_AS=0 RESET_PW=0 SUMMARY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -n|--dry-run) DRY_RUN=1 ;;
@@ -26,13 +27,15 @@ while [ $# -gt 0 ]; do
     --rust) RUST=1 ;;
     --uninstall-android-studio) UNINSTALL_AS=1 ;;
     --reset-password-history) RESET_PW=1 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    --summary) SUMMARY=1; DRY_RUN=1 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1 (see --help)" >&2; exit 1 ;;
   esac
   shift
 done
 
 [ "$(uname)" = "Darwin" ] || { echo "This script is for macOS only." >&2; exit 1; }
+[ "$SUMMARY" -eq 1 ] && exec 3>&1 >/dev/null 2>&1
 
 FREED_KB=0
 DATA_VOL=/System/Volumes/Data; [ -d "$DATA_VOL" ] || DATA_VOL=/
@@ -196,6 +199,10 @@ if [ "$RESET_PW" -eq 1 ]; then
 fi
 
 # Report: large folders this script never touches ------------------------------------
+if [ "$SUMMARY" -eq 1 ]; then
+  printf '%s\t-\t%s\n' "$FREED_KB" "$FREED_KB" >&3
+  exit 0
+fi
 section "Other big folders to review manually (not touched)"
 for d in "$HOME/Downloads" \
          "$HOME/Library/Developer/CoreSimulator/Devices" \

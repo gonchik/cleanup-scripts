@@ -14,4 +14,4 @@ for a in "$@"; do
     if [[ "$a" =~ ^[0-9]+$ ]]; then ARGS+=(--older-than "$a"); else ARGS+=("$a"); fi
 done
 
-exec "$(cd "$(dirname "$0")" && pwd)/logs_reviewer.sh" "${ARGS[@]}"
+exec bash "$(cd "$(dirname "$0")" && pwd)/logs_reviewer.sh" "${ARGS[@]}"
